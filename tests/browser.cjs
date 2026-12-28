@@ -8,9 +8,10 @@ const report = process.env.CCTMP;
 const errors = [];
 let browser;
 async function open(width,height,number=1,init) {
-  const p=await browser.newPage({
+  const context=await browser.newContext({
     viewport:{width,height},isMobile:width<=740,hasTouch:width<=740,reducedMotion:'reduce'
   });
+  const p=await context.newPage();
   p.setDefaultTimeout(4800);
   p.on('pageerror',e=>errors.push(e.message));
   p.on('console',m=>{if (m.type()==='error') errors.push(m.text())});
@@ -20,6 +21,8 @@ async function open(width,height,number=1,init) {
   if (base.startsWith('http')) assert.equal(result.status(),200);
   await p.evaluate(()=>document.fonts.ready);
   await p.waitForFunction(()=>!!window.render_game_to_text);
+  assert.ok((await p.title()).endsWith(' · ND/PN - 18'));
+  assert.equal(await p.locator('#group-label:visible,.mobile-group:visible').innerText(),'ND/PN - 18');
   return p;
 }
 const snap=async(p,name)=>{if(report) await p.screenshot({path:path.join(report,name+'.png')})};
@@ -143,7 +146,7 @@ async function desktop() {
     await key('f');
     await p.waitForFunction(()=>!document.fullscreenElement);
   }
-  await p.close();
+  await p.context().close();
   console.log('Миша, перетягування, клавіатура, помилки, навігація, відновлення та приклади працюють.');
 }
 async function runAll() {
@@ -159,6 +162,7 @@ async function runAll() {
     for(const t of window.ND18.tasks){
       const s=()=>JSON.parse(window.render_game_to_text());
       if(s().number!==t.number || s().solved) throw Error('Навігація '+t.number);
+      if(!document.title.endsWith(' · ND/PN - 18')) throw Error('Назва групи '+t.number);
       if(get('#goal').textContent!==t.prompt) throw Error('Умова '+t.number);
       const rows=[...t.lines,...t.extras];
       for(const [k,l] of rows.entries()){
@@ -212,7 +216,7 @@ async function runAll() {
   assert.equal((await state(p)).completed.length,42);
   assert.equal((await state(p)).solved,true);
   assert.equal(await p.locator('#percent').innerText(),'100%');
-  await p.close();
+  await p.context().close();
   console.log(`Виконано ${outcome.length}/42 через кнопки сайту. Підсумок, усі приклади, підказки, посилання й прогрес перевірено.`);
 }
 async function touch() {
@@ -254,7 +258,7 @@ async function touch() {
   await p.setViewportSize({width:360,height:640});
   await settle(p);
   assert.ok(await p.locator('#mobile-actions #check').isVisible());
-  await p.close();
+  await p.context().close();
   console.log('Емуляція дотиків. Завдання 42, заміна рядків, скасування дії, перехід до пропущених і зміна ширини працюють.');
 }
 async function noStorage() {
@@ -266,12 +270,93 @@ async function noStorage() {
   await p.locator('#next').click();
   await p.locator('#prev').click();
   assert.equal((await state(p)).filled,1);
-  await p.close();
+  await p.locator('#reset-progress').click();
+  await p.locator('#confirm-reset').click();
+  assert.equal((await state(p)).filled,0);
+  assert.match(await p.locator('#toast').innerText(),/лише в цій вкладці/);
+  await p.context().close();
   console.log('За недоступного localStorage чернетка працює в межах вкладки.');
+}
+async function resetProgress(mobile) {
+  const p=await open(mobile?320:1366,mobile?568:768);
+  const press=selector=>mobile?p.locator(selector).tap():p.locator(selector).click();
+  const saved=()=>p.evaluate(()=>localStorage.getItem('codeconstruct.nd18.v1'));
+  assert.equal(await p.locator('#reset-progress').isDisabled(),true);
+  await p.evaluate(()=>{
+    localStorage.setItem('codeconstruct.classic.v2','other-game');
+    const click=s=>document.querySelector(s).click();
+    for(const task of window.ND18.tasks.slice(0,2)) {
+      task.lines.forEach((_,i)=>click('#bank [data-block="'+i+'"]'));
+      click('#check');
+      click('#check');
+    }
+    click('#bank [data-block="0"]');
+    // Імітуємо запис попередньої версії, в якому немає resetAt.
+    const data=JSON.parse(localStorage.getItem('codeconstruct.nd18.v1'));
+    delete data.resetAt;
+    localStorage.setItem('codeconstruct.nd18.v1',JSON.stringify(data));
+  });
+  await p.reload();
+  assert.deepEqual((await state(p)).completed,[1,2]);
+  assert.equal((await state(p)).filled,1);
+  await press(block(1));
+  if(mobile) await press('#toggle-list');
+  assert.equal(await p.locator('#percent').innerText(),'5%');
+  const before=await saved();
+  await snap(p,mobile?'reset-mobile':'reset-desktop');
+  await press('#reset-progress');
+  assert.equal((await state(p)).dialog,'Скинути прогрес?');
+  assert.match(await p.locator('#dialog-body').innerText(),/2 з 42 завдань \(5%\)/);
+  assert.equal(await p.evaluate(()=>document.activeElement.textContent),'Скасувати');
+  await snap(p,mobile?'reset-mobile-dialog':'reset-desktop-dialog');
+  await press('#dialog-footer [data-dismiss]');
+  assert.equal(await saved(),before);
+  let other;
+  if(!mobile) {
+    await press('#reset-progress');
+    await p.keyboard.press('Escape');
+    assert.equal(await saved(),before);
+    other=await p.context().newPage();
+    await other.goto(base);
+    assert.equal((await state(other)).completed.length,2);
+  }
+  await press('#reset-progress');
+  await press('#confirm-reset');
+  assert.equal((await state(p)).number,1);
+  assert.deepEqual((await state(p)).completed,[]);
+  assert.equal((await state(p)).filled,0);
+  assert.equal(await p.locator('#undo').isDisabled(),true);
+  assert.equal(await p.locator('#reset-progress').isDisabled(),true);
+  assert.equal(await p.locator('#percent').textContent(),'0%');
+  assert.equal(await p.locator('.nav-task.done,.nav-task.started').count(),0);
+  if(other) {
+    await other.waitForFunction(()=>JSON.parse(window.render_game_to_text()).completed.length===0,null,{timeout:4000});
+    assert.equal((await state(other)).number,1);
+  }
+  const fresh=JSON.parse(await saved());
+  assert.equal(fresh.last,1);
+  assert.equal(Object.keys(fresh.states).length,1);
+  assert.ok(Object.values(fresh.states)[0].slots.every(x=>x===null));
+  await p.reload();
+  assert.equal((await state(p)).completed.length,0);
+  await p.goto(base+'#task-3');
+  await p.waitForFunction(()=>JSON.parse(window.render_game_to_text()).number===3);
+  assert.equal((await state(p)).filled,0);
+  assert.equal(await p.evaluate(()=>localStorage.getItem('codeconstruct.classic.v2')),'other-game');
+  if(mobile) {
+    await p.setViewportSize({width:741,height:900});
+    await settle(p);
+    assert.equal(await p.locator('#group-label').isVisible(),true);
+    assert.ok(await p.locator('.top').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  }
+  await p.context().close();
+  console.log(mobile?'Скидання дотиком, 5% → 0%, повторне відкриття.':'Скасування, дві вкладки, старі збереження й ізоляція від іншої гри.');
 }
 async function main() {
   browser=await chromium.launch({headless:true});
   try {
+    await resetProgress(false);
+    await resetProgress(true);
     await desktop();
     await runAll();
     await touch();

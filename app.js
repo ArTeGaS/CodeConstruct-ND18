@@ -58,13 +58,18 @@ const completed = new Set();
 const openGroups = new Set();
 let last = 1;
 let shownAll = false;
+let resetAt = 0;
 let draggableId = null;
 const stateToken = t => t.number + ':' + t.source + ':' + t.lines.map(l=>l.line).join('.');
 
-function restoreAll() {
+function readProgress() {
+  try { return JSON.parse(localStorage.getItem(NS)); }
+  catch { storageOk=false; return null; }
+}
+function restoreAll(data=readProgress()) {
   try {
-    const data = JSON.parse(localStorage.getItem(NS));
     if (!data || typeof data !== 'object') return;
+    resetAt=Number.isSafeInteger(data.resetAt) ? data.resetAt : 0;
     if (Number.isInteger(data.last) && tasks[data.last-1]) last = data.last;
     for (const t of tasks) {
       const raw = data.states?.[stateToken(t)];
@@ -82,7 +87,7 @@ function saveAll() {
     states[stateToken(tasks[n-1])] = { ...draft, done:completed.has(n) };
   }
   try {
-    localStorage.setItem(NS,JSON.stringify({states,last:task.number}));
+    localStorage.setItem(NS,JSON.stringify({states,last:task.number,resetAt}));
     storageOk = true;
   } catch { storageOk = false; }
   $('storage').innerHTML = storageOk
@@ -96,6 +101,7 @@ function drawNav() {
   $('progress').value = count;
   $('percent').textContent = `${Math.round(count/tasks.length*100)}%`;
   $('done-text').textContent = `Виконано ${count} з ${tasks.length}`;
+  $('reset-progress').disabled = !count && ![...drafts.values()].some(d=>d.slots.some(Boolean));
   const items = projects.map((name, g) => {
     const group = tasks.filter(t=>t.project===g);
     const visible = group.filter(t=>!q || (/^\d+$/.test(q) ?
@@ -164,7 +170,7 @@ function fromHash() {
   const found = location.hash.match(/^#(?:task-)?(\d+)$/);
   return found && tasks[Number(found[1])-1] ? Number(found[1]) : null;
 }
-function go(number, user=true) {
+function go(number, user=true, persist=true) {
   if (!Number.isInteger(number) || !tasks[number-1]) return;
   clearTimeout(toastTimer);
   $('toast').hidden=true;
@@ -186,14 +192,14 @@ function go(number, user=true) {
   $('exercise-number').textContent = 'Завдання ' + two(number);
   $('prev').disabled = number === 1;
   $('next').disabled = number === tasks.length;
-  document.title = `${two(number)}. ${task.title} · CodeConstruct · НД-18`;
+  document.title = `${two(number)}. ${task.title} · CodeConstruct · ${$('group-label').textContent}`;
   $('filename').innerHTML = `${icon('file')} ${safe(files[task.source][1])} <span>·</span> Python`;
   if (user && fromHash() !== number) {
     try { history.pushState(null, '', '#task-'+number); } catch { location.hash = 'task-'+number; }
   }
   if (narrow.matches) setNav(false);
   $('workspace').scrollTop = 0;
-  saveAll();
+  if (persist) saveAll();
   drawNav();
   keepVisible();
   render();
@@ -524,6 +530,37 @@ $('check').onclick=check;
 $('undo').onclick=()=>backOrForward(true);
 $('redo').onclick=()=>backOrForward(false);
 $('reset').onclick=()=>mutate(()=>{puzzleState.slots.fill(null);});
+
+function restart(fromOtherTab=null) {
+  if ($('modal').open) $('modal').close();
+  endDrag();
+  completed.clear();
+  drafts.clear();
+  openGroups.clear();
+  shownAll=false;
+  last=1;
+  $('catalog').scrollTop=0;
+  if (fromOtherTab) restoreAll(fromOtherTab);
+  else resetAt=Date.now();
+  go(last,true,!fromOtherTab);
+  toast(fromOtherTab ? 'Прогрес скинуто в іншій вкладці.' :
+    storageOk ? 'Прогрес скинуто до 0%.' : 'Прогрес скинуто лише в цій вкладці.');
+}
+$('reset-progress').onclick=()=>{
+  const where=storageOk?'у цьому браузері':'у цій вкладці';
+  showDialog('Скинути прогрес?',
+    `<p>Виконано ${completed.size} з ${tasks.length} завдань (${$('percent').textContent}).</p>
+     <p class="reset-details">Усі позначки про виконання й чернетки ${where} буде видалено. Гра почнеться з першого завдання.</p>`,
+    '<button type="button" class="quiet" data-dismiss>Скасувати</button><button type="button" class="primary" id="confirm-reset">Скинути</button>');
+  $('confirm-reset').onclick=()=>restart();
+  focusHere($('dialog-footer').querySelector('[data-dismiss]'));
+};
+// Друга відкрита вкладка не повинна записати старий прогрес поверх скинутого.
+window.addEventListener('storage',e=>{
+  if (e.key!==NS || !e.newValue) return;
+  const saved=readProgress();
+  if (Number.isSafeInteger(saved?.resetAt) && saved.resetAt>0 && saved.resetAt!==resetAt) restart(saved);
+});
 $('shuffle').onclick=()=>{
   const used=new Set(puzzleState.slots.filter(Boolean).map(s=>s.id));
   const ids=puzzleState.bank.filter(id=>!used.has(id));
